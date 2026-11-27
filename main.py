@@ -1,12 +1,45 @@
+"""
+FutureEval forecasting bot.
+
+Built on the official Metaculus template (github.com/Metaculus/metac-bot-template)
+and the forecasting-tools framework. This file replaces the template's main.py;
+everything else in the template repository stays as it is.
+
+What this bot adds on top of the template, and the published finding behind each
+choice (Metaculus FutureEval analyses and bot-maker surveys, 2025-2026):
+
+  1. Ensemble of several models at high reasoning effort, median-aggregated.
+     (High-reasoning variants beat their standard twins in every paired
+     comparison; most prize winners aggregate several forecasts.)
+  2. Two or more independent research sources per question.
+     (Number of research sources correlated with tournament score.)
+  3. Explicit base rates and status-quo weighting in every prompt.
+     (Winners who computed base rates scored higher.)
+  4. Probability caps on the final forecast.
+     (Capping was the strongest differentiator among winners: one confident
+     miss can erase a season of gains.)
+  5. Guards against the costly mistakes winners reported: treating an open
+     question as resolved, stale news, unit mix-ups, and skipped questions.
+  6. Simple, single-pass prompts. No personas, no stacking.
+     (Bot makers' most repeated advice: simplicity beats complexity.)
+
+Rules of the tournament this bot follows: no human in the loop, one bot per
+person, and a comment with the bot's reasoning on every forecast.
+"""
+
 import argparse
 import asyncio
+import json
 import logging
+import os
+import re
+import urllib.request
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 import dotenv
 
-# Runtime helpers (env validation, banners, dependency-warning suppression).
+# Runtime helpers that ship with the template repository.
 from bot_helpers import (
     check_environment,
     print_run_summary_banner,
@@ -16,9 +49,13 @@ from bot_helpers import (
 
 silence_noisy_dependencies()
 
-from forecasting_tools import (
+from forecasting_tools import (  # noqa: E402
     AskNewsSearcher,
     BinaryQuestion,
+    ConditionalPrediction,
+    ConditionalQuestion,
+    DatePercentile,
+    DateQuestion,
     ForecastBot,
     GeneralLlm,
     MetaculusClient,
@@ -26,17 +63,13 @@ from forecasting_tools import (
     MultipleChoiceQuestion,
     NumericDistribution,
     NumericQuestion,
-    DateQuestion,
-    DatePercentile,
     Percentile,
-    ConditionalQuestion,
-    ConditionalPrediction,
-    PredictionTypes,
-    PredictionAffirmed,
-    BinaryPrediction,
+    PredictedOption,
     PredictedOptionList,
+    PredictionAffirmed,
+    PredictionTypes,
     ReasonedPrediction,
-    SmartSearcher,
+    BinaryPrediction,
     clean_indents,
     structure_output,
 )
@@ -45,296 +78,1051 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 
-class FallTemplateBot2026(ForecastBot):
-    """
-    This is the template bot for the Fall 2026 FutureEval Bot Tournament.
-    This is a copy of what is used by Metaculus to run the Metac Bots in our benchmark, provided as a template for new bot makers.
-    This template is given as-is, and is use-at-your-own-risk.
-    We have covered most test cases in forecasting-tools it may be worth double checking key components locally.
-    So far our track record has been 1 mentionable bug per season (affecting forecasts for 1-2% of total questions)
+# =============================================================================
+#  SETTINGS YOU CAN CHANGE
+# =============================================================================
 
-    This bot is identical to SummerTemplateBot2026.
+# Cost/strength profile. Change this one word to switch.
+#   "economy"  - cheapest models, about 5 forecasts per question
+#   "balanced" - mid-tier models, two search passes
+#   "full"     - flagship models, two search passes
+# Can also be set without editing this file through an environment variable
+# (or GitHub repository variable) called BOT_PROFILE.
+DEFAULT_PROFILE = "economy"
 
-    The main entry point of this bot is `bot.forecast_on_tournament(tournament_id)` in the parent class.
-    See the script at the bottom of the file for more details on how to run the bot.
-    Ignoring the finer details, the general flow is:
-    - Load questions from Metaculus
-    - For each question
-        - Execute run_research a number of times equal to research_reports_per_question
-        - Execute respective run_forecast function `predictions_per_research_report * research_reports_per_question` times
-        - Aggregate the predictions
-        - Submit prediction (if publish_reports_to_metaculus is True)
-    - Return a list of ForecastReport objects
+# Which tournaments the scheduled run forecasts on.
+#   MiniBench: a new $1,000 round every two weeks; the place to practise and tune.
+#   Seasonal:  the main $50,000 tournament. Off until the bot has been checked on
+#              MiniBench; switch to True at the start of a season.
+RUN_MINIBENCH = True
+RUN_SEASONAL_TOURNAMENT = False
 
-    Alternatively, you can use the MetaculusClient to make a custom filter of questions to forecast on
-    and forecast them with `bot.forecast_questions(questions)`
+# The Metaculus Cup is a tournament for humans: bots cannot win prizes there.
+# The template schedules a run on it every two days; this keeps that run from
+# spending credits. Set to True only to benchmark the bot against humans.
+RUN_METACULUS_CUP = False
 
-    Only the research and forecast functions need to be implemented in ForecastBot subclasses,
-    though you may want to override other ForecastBot functions.
-    In this example, you can change the prompts to be whatever you want since,
-    structure_output uses an LLM to intelligently reformat the output into the needed structure.
+# Final binary forecasts are kept inside this range.
+BINARY_MIN = 0.02
+BINARY_MAX = 0.98
 
-    By default (i.e. 'tournament' mode), when you run this script, it will forecast on any open questions in the
-    primary bot tournament and MiniBench. If you want to forecast on only one or the other, you can remove one
-    of them from the 'tournament' mode code at the bottom of the file.
+# Every multiple-choice option keeps at least this much probability.
+MC_MIN_OPTION_PROB = 0.01
 
-    You can experiment with what models work best with your bot by using the `llms` parameter when initializing the bot.
-    You can initialize the bot with any number of models. For example,
-    ```python
-    my_bot = MyBot(
-        ...
-        llms={  # choose your model names or GeneralLlm llms here, otherwise defaults will be chosen for you
-            "default": GeneralLlm(
-                model="openrouter/openai/gpt-4o", # "anthropic/claude-sonnet-4-20250514", etc (see docs for litellm)
-                temperature=0.3,
-                timeout=40,
-                allowed_tries=2,
-            ),
-            "summarizer": "openai/gpt-4o-mini",
-            "researcher": "asknews/news-summaries",
-            "parser": "openai/gpt-4o-mini",
-        },
-    )
-    ```
+# If the OpenRouter key has less than this many dollars left, the bot drops to
+# the "economy" profile on its own so it keeps forecasting instead of failing.
+LOW_CREDIT_USD = 8.0
 
-    Then you can access the model in custom functions like this:
-    ```python
-    research_strategy = self.get_llm("researcher", "model_name")
-    if research_strategy == "asknews/news-summaries":
-        ...
-    # OR
-    summarizer = await self.get_llm("summarizer", "llm").invoke(prompt)
-    # OR
-    reasoning = await self.get_llm("default", "llm").invoke(prompt)
-    ```
+# Percentiles the models are asked for on numeric questions.
+NUMERIC_PERCENTILES = [2.5, 5, 10, 20, 40, 50, 60, 80, 90, 95, 97.5]
 
-    If you end up having trouble with rate limits and want to try a more sophisticated rate limiter try:
-    ```python
-    from forecasting_tools import RefreshingBucketRateLimiter
-    rate_limiter = RefreshingBucketRateLimiter(
-        capacity=2,
-        refresh_rate=1,
-    ) # Allows 1 request per second on average with a burst of 2 requests initially. Set this as a class variable
-    await self.rate_limiter.wait_till_able_to_acquire_resources(1) # 1 because it's consuming 1 request (use more if you are adding a token limit)
-    ```
-    Additionally OpenRouter has large rate limits immediately on account creation
-    """
 
-    _max_concurrent_questions = (
-        1  # Set this to whatever works for your search-provider/ai-model rate limits
-    )
-    _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+# =============================================================================
+#  MODELS
+# =============================================================================
+# Each family lists OpenRouter model ids in order of preference. At start-up
+# the bot reads OpenRouter's public model list and uses the first id that
+# exists, so a retired model does not stop the bot. Update these lists
+# deliberately at the start of a season; newer is not automatically better.
 
-    ##################################### RESEARCH #####################################
+MODEL_FAMILIES: dict[str, list[str]] = {
+    "openai_flagship": ["openai/gpt-6.1-sol", "openai/gpt-6-sol"],
+    "openai_mid": ["openai/gpt-6.1-terra", "openai/gpt-6.1-sol", "openai/gpt-6-sol"],
+    "openai_small": ["openai/gpt-6-luna"],
+    "anthropic_flagship": ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"],
+    "anthropic_mid": ["anthropic/claude-sonnet-5.5"],
+    "anthropic_small": ["anthropic/claude-haiku-5.5"],
+    "google_flagship": ["google/gemini-4-argon"],
+}
 
-    async def run_research(self, question: MetaculusQuestion) -> str:
-        async with self._concurrency_limiter:
-            research = ""
-            researcher = self.get_llm("researcher")
+# (family, reasoning effort). Effort None means "provider default".
+ForecasterSlot = tuple[str, str | None]
 
-            prompt = self._get_research_prompt(question, researcher)
+PROFILES: dict[str, dict[str, Any]] = {
+    "economy": {
+        "forecasters": [
+            ("openai_small", "high"),
+            ("anthropic_small", "high"),
+            ("openai_small", "high"),
+            ("anthropic_small", "high"),
+            ("openai_small", "high"),
+        ],
+        "search": ("openai_small", "low"),
+        "second_search": False,
+        "agent_rounds": 1,
+    },
+    "balanced": {
+        "forecasters": [
+            ("openai_mid", "high"),
+            ("anthropic_mid", "high"),
+            ("openai_mid", "high"),
+            ("openai_small", "high"),
+            ("anthropic_small", "high"),
+        ],
+        "search": ("openai_mid", "low"),
+        "second_search": True,
+        "agent_rounds": 2,
+    },
+    "full": {
+        "forecasters": [
+            ("openai_flagship", "high"),
+            ("anthropic_flagship", "high"),
+            ("google_flagship", None),
+            ("openai_flagship", "high"),
+            ("anthropic_mid", "high"),
+        ],
+        "search": ("openai_flagship", "low"),
+        "second_search": True,
+        "agent_rounds": 3,
+    },
+}
 
-            if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
-            elif (
-                researcher == "asknews/news-summaries"
-                or researcher == "asknews/deep-research/low-depth"
-                or researcher == "asknews/deep-research/medium-depth"
-                or researcher == "asknews/deep-research/high-depth"
-            ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
+# Tried, in this order, when a forecaster's own model fails on a call.
+FALLBACK_FAMILIES = ["openai_small", "anthropic_small", "openai_mid"]
+
+# Tried, in this order, when the profile's web-search model cannot search.
+SEARCH_FALLBACK_FAMILIES = ["openai_mid", "openai_flagship"]
+
+# Parser and summarizer (cheap, low effort).
+UTILITY_FAMILY = "openai_small"
+
+FORECASTER_TIMEOUT_S = 480
+FORECASTER_MAX_TOKENS = 48_000
+SEARCH_TIMEOUT_S = 360
+SEARCH_MAX_TOKENS = 16_000
+SEARCH_MAX_RESULTS = 12
+
+# Research agent: after the first briefing a cheap model reads it, names what is
+# still missing, and the bot searches again for exactly that. Each round costs
+# one cheap call plus up to AGENT_MAX_FOLLOWUPS web searches per question.
+# Set AGENT_ROUNDS=0 in the environment to switch the agent off.
+AGENT_MAX_FOLLOWUPS = 2
+
+
+# =============================================================================
+#  OPENROUTER HELPERS
+# =============================================================================
+
+
+def fetch_openrouter_model_ids(timeout: int = 20) -> set[str] | None:
+    """Ids of every model OpenRouter currently serves, or None if unreachable."""
+    try:
+        request = urllib.request.Request(
+            "https://openrouter.ai/api/v1/models",
+            headers={"User-Agent": "futureeval-bot"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        ids = {
+            item["id"]
+            for item in payload.get("data", [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        return ids or None
+    except Exception as error:  # network trouble must never stop the bot
+        logger.warning(f"Could not read the OpenRouter model list: {error}")
+        return None
+
+
+def fetch_openrouter_credit_remaining(timeout: int = 20) -> float | None:
+    """Dollars left on the OpenRouter key, or None if unknown or uncapped."""
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        return None
+    try:
+        request = urllib.request.Request(
+            "https://openrouter.ai/api/v1/auth/key",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "User-Agent": "futureeval-bot",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        remaining = payload.get("data", {}).get("limit_remaining")
+        return float(remaining) if remaining is not None else None
+    except Exception as error:
+        logger.warning(f"Could not read the OpenRouter credit balance: {error}")
+        return None
+
+
+class ModelRoster:
+    """Turns family names into ready-to-call models for the chosen profile."""
+
+    def __init__(self, profile_name: str, available_ids: set[str] | None) -> None:
+        if profile_name not in PROFILES:
+            raise ValueError(
+                f"Unknown profile '{profile_name}'. Use one of: {list(PROFILES)}"
+            )
+        self.profile_name = profile_name
+        self.profile = PROFILES[profile_name]
+        self.available_ids = available_ids
+
+    def resolve(self, family: str) -> str | None:
+        """First id of the family that OpenRouter serves (None if none do)."""
+        candidates = MODEL_FAMILIES[family]
+        if self.available_ids is None:
+            return candidates[0]
+        for candidate in candidates:
+            if candidate in self.available_ids:
+                return candidate
+        logger.warning(
+            f"No model of family '{family}' is on OpenRouter right now "
+            f"(looked for {candidates})."
+        )
+        return None
+
+    def make_llm(
+        self,
+        family: str,
+        effort: str | None,
+        *,
+        timeout: int = FORECASTER_TIMEOUT_S,
+        max_tokens: int = FORECASTER_MAX_TOKENS,
+        allowed_tries: int = 2,
+        **extra: Any,
+    ) -> GeneralLlm | None:
+        model_id = self.resolve(family)
+        if model_id is None:
+            return None
+        kwargs: dict[str, Any] = {
+            "model": f"openrouter/{model_id}",
+            "temperature": None,  # reasoning models: leave sampling to the provider
+            "timeout": timeout,
+            "allowed_tries": allowed_tries,
+            "max_tokens": max_tokens,
+        }
+        if effort:
+            kwargs["reasoning"] = {"effort": effort}
+        kwargs.update(extra)
+        return GeneralLlm(**kwargs)
+
+    def forecasters(self) -> list[GeneralLlm]:
+        llms: list[GeneralLlm] = []
+        for family, effort in self.profile["forecasters"]:
+            llm = self.make_llm(family, effort)
+            if llm is None:
+                # Keep the number of forecasts: stand in the first fallback that exists.
+                for fallback_family in FALLBACK_FAMILIES:
+                    llm = self.make_llm(fallback_family, "high")
+                    if llm is not None:
+                        break
+            if llm is not None:
+                llms.append(llm)
+        if not llms:
+            raise RuntimeError(
+                "None of the configured models exist on OpenRouter. "
+                "Update MODEL_FAMILIES at the top of main.py."
+            )
+        return llms
+
+    def fallbacks(self) -> list[GeneralLlm]:
+        llms = []
+        for family in FALLBACK_FAMILIES:
+            llm = self.make_llm(family, "high", allowed_tries=1)
+            if llm is not None:
+                llms.append(llm)
+        return llms
+
+    def search_llms(self) -> list[GeneralLlm]:
+        """
+        Models that search the web themselves through OpenRouter's web plugin,
+        in the order to try them: the profile's choice with the provider's own
+        search, then stronger families, then the profile's choice with
+        OpenRouter's generic search engine.
+        """
+        family, effort = self.profile["search"]
+        llms: list[GeneralLlm] = []
+        seen: set[str] = set()
+        for candidate_family in [family] + SEARCH_FALLBACK_FAMILIES:
+            llm = self.make_llm(
+                candidate_family,
+                effort,
+                timeout=SEARCH_TIMEOUT_S,
+                max_tokens=SEARCH_MAX_TOKENS,
+                allowed_tries=1,
+                plugins=[
+                    {"id": "web", "max_results": SEARCH_MAX_RESULTS, "engine": "native"}
+                ],
+                web_search_options={"search_context_size": "high"},
+            )
+            if llm is not None and llm.model not in seen:
+                seen.add(llm.model)
+                llms.append(llm)
+        generic = self.make_llm(
+            family,
+            effort,
+            timeout=SEARCH_TIMEOUT_S,
+            max_tokens=SEARCH_MAX_TOKENS,
+            allowed_tries=1,
+            plugins=[{"id": "web", "max_results": 8}],
+        )
+        if generic is not None:
+            llms.append(generic)
+        return llms
+
+    def utility_llm(self) -> GeneralLlm:
+        llm = self.make_llm(
+            UTILITY_FAMILY, "low", timeout=180, max_tokens=8_000, allowed_tries=3
+        )
+        if llm is None:
+            for family in FALLBACK_FAMILIES:
+                llm = self.make_llm(
+                    family, "low", timeout=180, max_tokens=8_000, allowed_tries=3
                 )
-            elif researcher.startswith("smart-searcher"):
-                model_name = researcher.removeprefix("smart-searcher/")
-                searcher = SmartSearcher(
-                    model=model_name,
-                    temperature=0,
-                    num_searches_to_run=2,
-                    num_sites_per_search=10,
-                    use_advanced_filters=False,
-                )
-                research = await searcher.invoke(prompt)
-            elif not researcher or researcher == "None" or researcher == "no_research":
-                research = ""
-            else:
-                research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
+                if llm is not None:
+                    break
+        if llm is None:
+            raise RuntimeError("No utility model is available on OpenRouter.")
+        return llm
 
-    @staticmethod
-    def _get_research_prompt(
-        question: MetaculusQuestion, researcher: str | GeneralLlm
-    ) -> str:
-        if GeneralLlm.to_model_name(researcher) == "asknews/news-summaries":
-            return question.question_text
 
-        prompt = clean_indents(
-            f"""
-            You are an assistant to a superforecaster.
-            The superforecaster will give you a question they intend to forecast on.
-            To be a great assistant, you generate a concise but detailed rundown of the most relevant news, including if the question would resolve Yes or No based on current information.
-            You do not produce forecasts yourself.
+# =============================================================================
+#  TEXT HELPERS (pure functions, no network)
+# =============================================================================
 
-            Question:
-            {question.question_text}
+_NUMBER = r"[-+]?\d[\d,]*(?:\.\d+)?|[-+]?\.\d+"
 
-            This question's outcome will be determined by the specific criteria below:
-            {question.resolution_criteria}
 
-            {question.fine_print}
+def _to_float(token: str) -> float:
+    return float(token.replace(",", ""))
+
+
+def parse_binary_probability(text: str) -> float | None:
+    """Value of the last 'Probability: ZZ%' line as a 0-1 number, else None."""
+    matches = re.findall(
+        r"Probability\s*[:=]\s*\**\s*(\d+(?:\.\d+)?)\s*%", text, flags=re.IGNORECASE
+    )
+    if not matches:
+        return None
+    value = float(matches[-1])
+    if not 0 <= value <= 100:
+        return None
+    return value / 100.0
+
+
+def parse_option_probabilities(text: str, options: list[str]) -> list[float] | None:
+    """
+    Reads the final 'Option: probability' line for each option, in the order
+    given. Returns probabilities that sum to 1, or None if the text is unclear.
+    """
+    lines = text.splitlines()
+    raw: list[float] = []
+    for option in options:
+        pattern = re.compile(
+            r"^[\s>*\-•]*(?:option\s+)?[\"'`*]*"
+            + re.escape(option)
+            + r"[\"'`*]*\s*[:=]\s*\**\s*("
+            + _NUMBER
+            + r")\s*(%?)",
+            flags=re.IGNORECASE,
+        )
+        found: tuple[float, bool] | None = None
+        for line in lines:
+            match = pattern.match(line)
+            if match:
+                found = (_to_float(match.group(1)), match.group(2) == "%")
+        if found is None:
+            return None
+        value, has_percent_sign = found
+        raw.append(value / 100.0 if has_percent_sign else value)
+
+    total = sum(raw)
+    if total <= 0:
+        return None
+    if 90 <= total <= 110:  # percentages written without the % sign
+        raw = [value / 100.0 for value in raw]
+        total = sum(raw)
+    if not 0.9 <= total <= 1.1:
+        return None
+    if any(value < 0 for value in raw):
+        return None
+    return [value / total for value in raw]
+
+
+def floor_and_normalize(probabilities: list[float], floor: float) -> list[float]:
+    """Raise every probability to at least `floor`, keeping the total at 1."""
+    count = len(probabilities)
+    if count == 0:
+        return probabilities
+    floor = min(floor, 1.0 / count)
+    total = sum(probabilities)
+    probabilities = (
+        [1.0 / count] * count
+        if total <= 0
+        else [value / total for value in probabilities]
+    )
+    # Fix the floored options, rescale the rest; repeat until stable.
+    floored = [False] * count
+    for _ in range(count):
+        changed = False
+        free_mass = 1.0 - floor * sum(floored)
+        free_total = sum(v for v, is_floored in zip(probabilities, floored) if not is_floored)
+        for index, value in enumerate(probabilities):
+            if floored[index]:
+                continue
+            scaled = value / free_total * free_mass if free_total > 0 else floor
+            if scaled < floor:
+                floored[index] = True
+                changed = True
+        if not changed:
+            break
+    free_mass = 1.0 - floor * sum(floored)
+    free_total = sum(v for v, is_floored in zip(probabilities, floored) if not is_floored)
+    result = []
+    for value, is_floored in zip(probabilities, floored):
+        if is_floored or free_total <= 0:
+            result.append(floor)
+        else:
+            result.append(value / free_total * free_mass)
+    return result
+
+
+def parse_percentile_lines(text: str) -> dict[float, float] | None:
+    """
+    Reads 'Percentile P: value' lines (last occurrence of each P wins).
+    Returns {P: value} only when every value is a bare number; a value written
+    with words or units ('1.2 million', '45%') returns None so the caller can
+    hand the text to the model-based parser, which converts units.
+    """
+    pattern = re.compile(
+        r"^[\s>*\-•]*Percentile\s+(\d+(?:\.\d+)?)\s*[:=]\s*(.*?)\s*$",
+        flags=re.IGNORECASE,
+    )
+    found: dict[float, float] = {}
+    for line in text.splitlines():
+        match = pattern.match(line)
+        if not match:
+            continue
+        percentile = float(match.group(1))
+        value_text = match.group(2).strip().strip("*`\"'")
+        value_text = re.sub(r"\s*\((?:lowest|highest)[^)]*\)\s*$", "", value_text)
+        if not re.fullmatch(_NUMBER, value_text):
+            return None
+        found[percentile] = _to_float(value_text)
+    return found or None
+
+
+def tidy_percentiles(found: dict[float, float]) -> list[Percentile]:
+    """Sorted Percentile objects; values forced to be non-decreasing."""
+    ordered = sorted(found.items())
+    values = sorted(value for _, value in ordered)
+    return [
+        Percentile(percentile=percentile / 100.0, value=value)
+        for (percentile, _), value in zip(ordered, values)
+        if 0 < percentile < 100
+    ]
+
+
+def percentiles_look_wrong(
+    percentiles: list[Percentile], lower_bound: float, upper_bound: float
+) -> bool:
+    """
+    True when the middle of the forecast sits far outside the question's range,
+    the usual sign of a unit mix-up (millions written where billions are asked).
+    """
+    if len(percentiles) < 3:
+        return True
+    middle = percentiles[len(percentiles) // 2].value
+    span = abs(upper_bound - lower_bound)
+    if span == 0:
+        return False
+    return middle < lower_bound - span or middle > upper_bound + span
+
+
+def format_date(moment: datetime | None) -> str:
+    return moment.strftime("%Y-%m-%d") if moment else "not stated"
+
+
+def model_label(llm: GeneralLlm) -> str:
+    return llm.model.removeprefix("openrouter/")
+
+
+# =============================================================================
+#  PROMPT PIECES
+# =============================================================================
+
+EVENT_WINDOW_RULE = (
+    "Which events count: the resolution criteria decide. Where they are silent, a "
+    "question about whether something happens by a date counts only events after "
+    "the question opened, while a question about a total or a value over a stated "
+    "period counts everything inside that period."
+)
+
+
+def question_context(question: MetaculusQuestion) -> str:
+    """The full question, exactly as the forecaster needs to see it."""
+    parts = [f"Question: {question.question_text}"]
+    if isinstance(question, MultipleChoiceQuestion):
+        parts.append(f"Options: {question.options}")
+    if question.group_question_option:
+        parts.append(
+            "This is one sub-question of a group; it asks specifically about: "
+            f"{question.group_question_option}"
+        )
+    if question.background_info:
+        parts.append(f"Background:\n{question.background_info}")
+    parts.append(
+        "Resolution criteria (not yet met; the question is still open):\n"
+        f"{question.resolution_criteria or 'not stated'}"
+    )
+    if question.fine_print:
+        parts.append(f"Fine print:\n{question.fine_print}")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    parts.append(
+        "Dates: "
+        f"today is {today}; "
+        f"the question opened {format_date(question.open_time)}; "
+        f"forecasting closes {format_date(question.close_time)}; "
+        f"it is scheduled to resolve by {format_date(question.scheduled_resolution_time)}."
+    )
+    parts.append(EVENT_WINDOW_RULE)
+    return "\n\n".join(parts)
+
+
+def research_prompt(question: MetaculusQuestion, focus: str) -> str:
+    if focus == "news":
+        tasks = clean_indents(
+            """
+            1. Current status: the latest developments that bear on the question, newest first, each with its date.
+            2. Resolution source: if the criteria name a source, page or data series, report its latest value or state and the date of that value.
+            3. Scheduled events, deadlines or decisions before the resolution date.
+            4. Anything in the criteria or fine print that could make the outcome differ from what headlines suggest.
             """
         )
-        return prompt
+    elif focus == "base_rates":
+        tasks = clean_indents(
+            """
+            1. Base rates: name the closest reference class and report how often comparable events happened over a comparable window, with counts.
+            2. History of this specific matter: earlier attempts, past values of the measured quantity, typical size of changes over this time span.
+            3. What experts, official forecasts or prediction markets currently say, each with its date.
+            4. Similar past forecasting questions and how they turned out, if you can find any.
+            """
+        )
+    else:
+        tasks = clean_indents(
+            """
+            1. Current status: the latest developments that bear on the question, newest first, each with its date.
+            2. Resolution source: if the criteria name a source, page or data series, report its latest value or state and the date of that value.
+            3. Base rates: name the closest reference class and report how often comparable events happened over a comparable window, with counts.
+            4. Scheduled events, deadlines or decisions before the resolution date.
+            5. What experts, official forecasts or prediction markets currently say, each with its date.
+            """
+        )
+    return clean_indents(
+        f"""
+        You are a research assistant for a forecaster. Search the web and write a factual briefing.
+        Do not give a probability and do not say how the question will resolve.
 
-    ##################################### BINARY QUESTIONS #####################################
+        {question_context(question)}
+
+        Report on:
+        {tasks}
+
+        Rules:
+        - Give the date of every fact. Say plainly when a fact is older than a month.
+        - If you could not find something, write "not found" instead of guessing.
+        - Keep it under 500 words. Plain text with short headings.
+        """
+    )
+
+
+def gap_prompt(question: MetaculusQuestion, research: str) -> str:
+    return clean_indents(
+        f"""
+        You are the research lead for a forecaster. Read the question and the briefing
+        collected so far, then decide what is still missing.
+
+        {question_context(question)}
+
+        Briefing so far:
+        {research}
+
+        A gap matters only if filling it could move the forecast: the latest value of the
+        resolution source, a scheduled decision date, a base rate with counts, or a claim in
+        the briefing that is undated, marked "not found", or contradicted by another line.
+
+        Answer in exactly this format and nothing else:
+        - If nothing important is missing, write one line: ENOUGH
+        - Otherwise write at most {AGENT_MAX_FOLLOWUPS} lines, each starting with "SEARCH:" followed by one
+          specific thing to look up, written so that a search engine could answer it.
+        """
+    )
+
+
+def parse_follow_ups(text: str) -> list[str]:
+    """Reads the research lead's reply. Returns the follow-up searches (may be empty)."""
+    found: list[str] = []
+    for line in (text or "").splitlines():
+        cleaned = line.strip().lstrip("-*0123456789. ").strip()
+        if cleaned.upper().startswith("SEARCH:"):
+            query = cleaned[len("SEARCH:"):].strip().strip('"')
+            if len(query) >= 8 and query.lower() not in (q.lower() for q in found):
+                found.append(query[:300])
+    return found[:AGENT_MAX_FOLLOWUPS]
+
+
+def follow_up_prompt(question: MetaculusQuestion, query: str) -> str:
+    return clean_indents(
+        f"""
+        You are a research assistant for a forecaster. Search the web for one specific thing.
+        Do not give a probability and do not say how the question will resolve.
+
+        {question_context(question)}
+
+        Find out: {query}
+
+        Rules:
+        - Answer only this point. Give the date and the source name of every fact.
+        - If you could not find it, write "not found" instead of guessing.
+        - Keep it under 200 words. Plain text.
+        """
+    )
+
+
+def review_prompt(question: MetaculusQuestion, research: str) -> str:
+    return clean_indents(
+        f"""
+        You are a sceptical reviewer helping a forecaster. Use only the briefing below.
+        Do not give a probability.
+
+        {question_context(question)}
+
+        Briefing:
+        {research}
+
+        Write, in under 220 words and plain text:
+        1. Strongest case that the outcome the headlines suggest happens (2-3 points).
+        2. Strongest case against it (2-3 points).
+        3. Which facts in the briefing are old, undated or conflict with each other.
+        4. The single thing most likely to make a confident forecast wrong.
+        """
+    )
+
+
+FINAL_CHECK = (
+    "Final check before you answer: the world changes slowly, so give the status "
+    "quo extra weight. Ask whether the research could be stale, mistaken, or about "
+    "a different event than the one in the criteria. Do not treat the question as "
+    "already decided unless the criteria are unmistakably met."
+)
+
+
+def binary_prompt(question: BinaryQuestion, research: str, extra: str = "") -> str:
+    return clean_indents(
+        f"""
+        You are forecasting a yes/no question. Aim to be well calibrated.
+
+        {question_context(question)}
+
+        Research briefing (may contain errors or old news; check the dates):
+        {research}
+
+        Work through these steps, a few sentences each:
+        1. What exactly has to happen, and by when, for the answer to be Yes. Note any edge cases in the criteria.
+        2. How much time is left, and what the outcome is if nothing changes.
+        3. Base rate: name a reference class and estimate how often such an event happens in a window this long. State the number and start from it.
+        4. The strongest evidence for moving up from the base rate and the strongest for moving down, with dates.
+        5. One concrete path to No and one concrete path to Yes.
+
+        {FINAL_CHECK}
+        Use a probability below 3% or above 97% only when the outcome is essentially settled.
+        {extra}
+
+        End with exactly one final line in this form: "Probability: ZZ%" (a number from 0 to 100).
+        """
+    )
+
+
+def multiple_choice_prompt(
+    question: MultipleChoiceQuestion, research: str, extra: str = ""
+) -> str:
+    return clean_indents(
+        f"""
+        You are forecasting a multiple-choice question. Aim to be well calibrated.
+
+        {question_context(question)}
+
+        Research briefing (may contain errors or old news; check the dates):
+        {research}
+
+        Work through these steps, a few sentences each:
+        1. What exactly decides which option wins, and by when. Note any edge cases in the criteria.
+        2. How much time is left, and which option wins if nothing changes.
+        3. Base rate: how often does each kind of outcome happen in comparable situations? State numbers.
+        4. The strongest evidence for and against the leading options, with dates.
+        5. One concrete way an unexpected option could win.
+
+        {FINAL_CHECK}
+        Leave at least 1-2% on every option that is not ruled out by the criteria.
+        {extra}
+
+        End with your final probabilities, one line per option, in this exact order {question.options}, in this form:
+        Option_A: NN%
+        Option_B: NN%
+        ...
+        Use the option names exactly as written above. The numbers must add up to 100%.
+        """
+    )
+
+
+def numeric_prompt(
+    question: NumericQuestion,
+    research: str,
+    lower_bound_message: str,
+    upper_bound_message: str,
+    extra: str = "",
+) -> str:
+    percentile_lines = "\n".join(
+        f"Percentile {percentile:g}: XX" for percentile in NUMERIC_PERCENTILES
+    )
+    units = question.unit_of_measure or "not stated (infer them from the question)"
+    return clean_indents(
+        f"""
+        You are forecasting a numeric question. Aim to be well calibrated.
+
+        {question_context(question)}
+
+        Units for the answer: {units}
+        {lower_bound_message}
+        {upper_bound_message}
+
+        Research briefing (may contain errors or old news; check the dates):
+        {research}
+
+        Work through these steps, a few sentences each:
+        1. What exactly is being measured, in which units, from which source, on which date.
+        2. How much time is left, the latest known value, and the outcome if nothing changes.
+        3. Base rate: how much has this quantity typically moved over a window this long? State numbers.
+        4. The outcome if the current trend continues, and what experts or markets expect.
+        5. One concrete path to a surprisingly low outcome and one to a surprisingly high outcome.
+
+        {FINAL_CHECK}
+        Forecasters are usually too narrow: set a wide range so the true value falls outside your 5th-95th percentiles only one time in ten.
+        {extra}
+
+        Formatting rules:
+        - Give every value in the units stated above, as a plain number (write 1500000, or 1.5 if the units are millions). No words, no unit symbols, no scientific notation.
+        - Values must increase from the lowest percentile to the highest.
+
+        End with your final answer in exactly this form:
+        {percentile_lines}
+        """
+    )
+
+
+# =============================================================================
+#  THE BOT
+# =============================================================================
+
+
+class EnsembleForecastBot(ForecastBot):
+    """
+    Flow for each question:
+      research (2+ sources in parallel)
+        -> research agent: find gaps, search again, sceptical review
+        -> several forecasts, each from the next model in the roster
+        -> median (binary, numeric) or mean (multiple choice)
+        -> caps and floors
+        -> forecast and comment posted to Metaculus
+    """
+
+    _max_concurrent_questions = 2
+    _structure_output_validation_samples = 2
+
+    def __init__(self, *, roster: ModelRoster, **kwargs: Any) -> None:
+        self.roster = roster
+        self._research_limiter: asyncio.Semaphore | None = None
+        self.forecaster_llms = roster.forecasters()
+        self.fallback_llms = roster.fallbacks()
+        self.search_llms = roster.search_llms()
+        self._search_start_index = 0
+        self.use_second_search = bool(roster.profile["second_search"])
+        self.utility_llm = roster.utility_llm()
+        env_rounds = os.getenv("AGENT_ROUNDS", "").strip()
+        self.agent_rounds = (
+            max(0, min(4, int(env_rounds)))
+            if env_rounds.isdigit()
+            else int(roster.profile.get("agent_rounds", 0))
+        )
+        utility = self.utility_llm
+        self._slot_counters: dict[Any, int] = {}
+        super().__init__(
+            predictions_per_research_report=len(self.forecaster_llms),
+            research_reports_per_question=1,
+            llms={
+                "default": self.forecaster_llms[0],
+                "summarizer": utility,
+                "researcher": utility,
+                "parser": utility,
+            },
+            **kwargs,
+        )
+
+    # ------------------------------ RESEARCH ------------------------------
+
+    def _limiter(self) -> asyncio.Semaphore:
+        # Created on first use so it belongs to the event loop that is running.
+        if self._research_limiter is None:
+            self._research_limiter = asyncio.Semaphore(self._max_concurrent_questions)
+        return self._research_limiter
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        async with self._limiter():
+            jobs: dict[str, Any] = {}
+            if self._asknews_is_configured():
+                jobs["News articles (AskNews)"] = self._asknews_research(question)
+            if self.search_llms:
+                if self.use_second_search:
+                    jobs["Web search: latest developments"] = self._web_research(
+                        question, "news"
+                    )
+                    jobs["Web search: base rates and expectations"] = (
+                        self._web_research(question, "base_rates")
+                    )
+                else:
+                    jobs["Web search"] = self._web_research(question, "combined")
+
+            sections: list[str] = []
+            if jobs:
+                results = await asyncio.gather(*jobs.values(), return_exceptions=True)
+                for title, result in zip(jobs.keys(), results):
+                    if isinstance(result, BaseException):
+                        logger.warning(
+                            f"Research source '{title}' failed for {question.page_url}: {result}"
+                        )
+                    elif isinstance(result, str) and result.strip():
+                        sections.append(f"## {title}\n{result.strip()}")
+
+            if not sections:
+                logger.warning(
+                    f"No research source worked for {question.page_url}; "
+                    "forecasting from model knowledge alone."
+                )
+                return (
+                    "No research could be retrieved for this question. Rely on your own "
+                    "knowledge, remember it may be out of date, and widen your uncertainty."
+                )
+
+            sections = await self._agent_follow_ups(question, sections)
+            research = "\n\n".join(sections)
+            logger.info(f"Research for {question.page_url}:\n{research}")
+            return research
+
+    async def _agent_follow_ups(
+        self, question: MetaculusQuestion, sections: list[str]
+    ) -> list[str]:
+        """
+        The research agent. Each round: a cheap model reads everything gathered so far
+        and lists what is missing; the bot searches for exactly those points and adds
+        the answers. Ends early when the model says ENOUGH. A final sceptical review
+        gives the forecasters the case for and against. Any failure here is logged and
+        skipped: the first briefing is always kept.
+        """
+        if self.agent_rounds <= 0 or not self.search_llms:
+            return sections
+        sections = list(sections)
+        asked: set[str] = set()
+        for round_number in range(1, self.agent_rounds + 1):
+            try:
+                reply = await self.utility_llm.invoke(
+                    gap_prompt(question, "\n\n".join(sections))
+                )
+            except Exception as error:
+                logger.warning(f"Research agent could not review {question.page_url}: {error}")
+                break
+            follow_ups = [q for q in parse_follow_ups(reply) if q.lower() not in asked]
+            if not follow_ups:
+                break
+            asked.update(q.lower() for q in follow_ups)
+            answers = await asyncio.gather(
+                *(self._follow_up_search(question, q) for q in follow_ups),
+                return_exceptions=True,
+            )
+            added = 0
+            for query, answer in zip(follow_ups, answers):
+                if isinstance(answer, BaseException):
+                    logger.warning(f"Follow-up search failed on {question.page_url}: {answer}")
+                elif isinstance(answer, str) and answer.strip():
+                    sections.append(f"## Follow-up {round_number}: {query}\n{answer.strip()}")
+                    added += 1
+            if added == 0:
+                break
+        try:
+            review = await self.utility_llm.invoke(
+                review_prompt(question, "\n\n".join(sections))
+            )
+            if review and review.strip():
+                sections.append(f"## Sceptical review of the briefing\n{review.strip()}")
+        except Exception as error:
+            logger.warning(f"Sceptical review failed on {question.page_url}: {error}")
+        return sections
+
+    async def _follow_up_search(self, question: MetaculusQuestion, query: str) -> str:
+        prompt = follow_up_prompt(question, query)
+        last_error: BaseException | None = None
+        for index in range(self._search_start_index, len(self.search_llms)):
+            llm = self.search_llms[index]
+            try:
+                answer = await llm.invoke(prompt)
+                if answer and answer.strip():
+                    return answer
+                last_error = ValueError(f"{llm.model} returned an empty answer")
+            except Exception as error:
+                last_error = error
+        raise RuntimeError(f"Every web-search model failed. Last error: {last_error}")
+
+    @staticmethod
+    def _asknews_is_configured() -> bool:
+        return bool(
+            (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
+            or os.getenv("ASKNEWS_API_KEY")
+        )
+
+    async def _asknews_research(self, question: MetaculusQuestion) -> str:
+        return await AskNewsSearcher().call_preconfigured_version(
+            "asknews/news-summaries", question.question_text
+        )
+
+    async def _web_research(self, question: MetaculusQuestion, focus: str) -> str:
+        """
+        Asks the first search model that works. Once a model has failed and a
+        later one has answered, the rest of the run starts from the later one.
+        """
+        prompt = research_prompt(question, focus)
+        last_error: BaseException | None = None
+        for index in range(self._search_start_index, len(self.search_llms)):
+            llm = self.search_llms[index]
+            try:
+                briefing = await llm.invoke(prompt)
+                if briefing and briefing.strip():
+                    self._search_start_index = max(self._search_start_index, index)
+                    return briefing
+                last_error = ValueError(f"{llm.model} returned an empty briefing")
+            except Exception as error:
+                last_error = error
+            logger.warning(
+                f"Web search with {llm.model} failed on {question.page_url}: {last_error}"
+            )
+        raise RuntimeError(f"Every web-search model failed. Last error: {last_error}")
+
+    # ------------------------------ MODEL CALLS ------------------------------
+
+    def _next_slot(self, question: MetaculusQuestion) -> int:
+        """Hands out forecaster slots 0, 1, 2... per question (no awaits: atomic)."""
+        key = question.id_of_question or question.page_url or id(question)
+        slot = self._slot_counters.get(key, 0)
+        self._slot_counters[key] = slot + 1
+        return slot
+
+    async def _invoke_forecaster(
+        self, question: MetaculusQuestion, prompt: str
+    ) -> tuple[str, str]:
+        """
+        Runs the prompt on this forecast's model; on failure, on the fallbacks.
+        Returns (model name, reasoning text).
+        """
+        slot = self._next_slot(question)
+        primary = self.forecaster_llms[slot % len(self.forecaster_llms)]
+        candidates = [primary] + [
+            llm for llm in self.fallback_llms if llm.model != primary.model
+        ]
+        last_error: BaseException | None = None
+        for llm in candidates:
+            try:
+                reasoning = await llm.invoke(prompt)
+                if reasoning and reasoning.strip():
+                    return model_label(llm), reasoning
+                last_error = ValueError(f"{llm.model} returned an empty answer")
+            except Exception as error:
+                last_error = error
+            logger.warning(
+                f"Forecaster {llm.model} failed on {question.page_url}: {last_error}"
+            )
+        raise RuntimeError(
+            f"Every model failed for {question.page_url}. Last error: {last_error}"
+        )
+
+    @staticmethod
+    def _with_model_header(model_name: str, reasoning: str) -> str:
+        return f"Model: {model_name}\n\n{reasoning}"
+
+    # ------------------------------ BINARY ------------------------------
 
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str
     ) -> ReasonedPrediction[float]:
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
-
-            Your interview question is:
-            {question.question_text}
-
-            Question background:
-            {question.background_info}
-
-
-            This question's outcome will be determined by the specific criteria below. These criteria have not yet been satisfied:
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A brief description of a scenario that results in a No outcome.
-            (d) A brief description of a scenario that results in a Yes outcome.
-
-            You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
-            {self._get_conditional_disclaimer_if_necessary(question)}
-
-            The last thing you write is your final answer as: "Probability: ZZ%", 0-100
-            """
+        prompt = binary_prompt(
+            question, research, self._get_conditional_disclaimer_if_necessary(question)
         )
+        model_name, reasoning = await self._invoke_forecaster(question, prompt)
 
-        return await self._binary_prompt_to_forecast(question, prompt)
+        probability = parse_binary_probability(reasoning)
+        if probability is None:
+            parsed: BinaryPrediction = await structure_output(
+                reasoning,
+                BinaryPrediction,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=(
+                    "The text gives a probability forecast for a yes/no question. "
+                    "Return the final probability it states."
+                ),
+            )
+            probability = parsed.prediction_in_decimal
 
-    async def _binary_prompt_to_forecast(
-        self,
-        question: BinaryQuestion,
-        prompt: str,
-    ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a probability forecast for a binary question.
-            {self._create_resolved_question_parsing_message()}
-            """
-        )
-        binary_prediction: BinaryPrediction = await structure_output(
-            reasoning,
-            BinaryPrediction,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
-
+        probability = max(0.01, min(0.99, probability))
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
+            f"Forecast for {question.page_url} by {model_name}: {probability:.3f}"
         )
-        return ReasonedPrediction(prediction_value=decimal_pred, reasoning=reasoning)
+        return ReasonedPrediction(
+            prediction_value=probability,
+            reasoning=self._with_model_header(model_name, reasoning),
+        )
 
-    ##################################### MULTIPLE CHOICE QUESTIONS #####################################
+    # ------------------------------ MULTIPLE CHOICE ------------------------------
 
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str
     ) -> ReasonedPrediction[PredictedOptionList]:
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
-
-            Your interview question is:
-            {question.question_text}
-
-            The options are: {question.options}
-
-
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The status quo outcome if nothing changed.
-            (c) A description of a scenario that results in an unexpected outcome.
-
-            {self._get_conditional_disclaimer_if_necessary(question)}
-            You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
-
-            The last thing you write is your final probabilities for the N options in this order {question.options} as:
-            Option_A: Probability_A
-            Option_B: Probability_B
-            ...
-            Option_N: Probability_N
-            """
+        prompt = multiple_choice_prompt(
+            question, research, self._get_conditional_disclaimer_if_necessary(question)
         )
-        return await self._multiple_choice_prompt_to_forecast(question, prompt)
+        model_name, reasoning = await self._invoke_forecaster(question, prompt)
 
-    async def _multiple_choice_prompt_to_forecast(
-        self,
-        question: MultipleChoiceQuestion,
-        prompt: str,
-    ) -> ReasonedPrediction[PredictedOptionList]:
-        parsing_instructions = clean_indents(
-            f"""
-            Make sure that all option names are one of the following:
-            {question.options}
+        probabilities = parse_option_probabilities(reasoning, question.options)
+        if probabilities is not None:
+            probabilities = floor_and_normalize(probabilities, MC_MIN_OPTION_PROB)
+            prediction = PredictedOptionList(
+                predicted_options=[
+                    PredictedOption(option_name=option, probability=probability)
+                    for option, probability in zip(question.options, probabilities)
+                ]
+            )
+        else:
+            prediction = await structure_output(
+                text_to_structure=reasoning,
+                output_type=PredictedOptionList,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=clean_indents(
+                    f"""
+                    Make sure that all option names are one of the following:
+                    {question.options}
 
-            The text you are parsing may prepend these options with some variation of "Option" which you should remove if not part of the option names I just gave you.
-            Additionally, you may sometimes need to parse a 0% probability. Please do not skip options with 0% but rather make it an entry in your final list with 0% probability.
-            {self._create_resolved_question_parsing_message()}
-            """
-        )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        predicted_option_list: PredictedOptionList = await structure_output(
-            text_to_structure=reasoning,
-            output_type=PredictedOptionList,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
+                    The text may prepend the options with some variation of "Option"; remove it if it is not part of the names above.
+                    Keep options that were given 0%: include them in the list with probability 0.
+                    """
+                ),
+            )
 
-        logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."
-        )
+        logger.info(f"Forecast for {question.page_url} by {model_name}: {prediction}")
         return ReasonedPrediction(
-            prediction_value=predicted_option_list, reasoning=reasoning
+            prediction_value=prediction,
+            reasoning=self._with_model_header(model_name, reasoning),
         )
 
-    ##################################### NUMERIC QUESTIONS #####################################
+    # ------------------------------ NUMERIC ------------------------------
 
     async def _run_forecast_on_numeric(
         self, question: NumericQuestion, research: str
@@ -342,95 +1130,67 @@ class FallTemplateBot2026(ForecastBot):
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
-        prompt = clean_indents(
-            f"""
-            You are a professional forecaster interviewing for a job.
-
-            Your interview question is:
-            {question.question_text}
-
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-            Units for answer: {question.unit_of_measure if question.unit_of_measure else "Not stated (please infer this)"}
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
-
-            {lower_bound_message}
-            {upper_bound_message}
-
-            Formatting Instructions:
-            - Please notice the units requested and give your answer in these units (e.g. whether you represent a number as 1,000,000 or 1 million).
-            - Never use scientific notation.
-            - Always start with a smaller number (more negative if negative) and then increase from there. The value for percentile 10 should always be less than the value for percentile 20, and so on.
-
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
-            (b) The outcome if nothing changed.
-            (c) The outcome if the current trend continued.
-            (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
-
-            {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
-
-            The last thing you write is your final answer as:
-            "
-            Percentile 10: XX (lowest number value)
-            Percentile 20: XX
-            Percentile 40: XX
-            Percentile 60: XX
-            Percentile 80: XX
-            Percentile 90: XX (highest number value)
-            "
-            """
+        prompt = numeric_prompt(
+            question,
+            research,
+            lower_bound_message,
+            upper_bound_message,
+            self._get_conditional_disclaimer_if_necessary(question),
         )
-        return await self._numeric_prompt_to_forecast(question, prompt)
+        model_name, reasoning = await self._invoke_forecaster(question, prompt)
 
-    async def _numeric_prompt_to_forecast(
-        self,
-        question: NumericQuestion,
-        prompt: str,
-    ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a forecast distribution for a numeric question.
-            - This text is trying to answer the numeric question: "{question.question_text}".
-            {self._create_single_distribution_parsing_message(question)}
-            {self._create_resolved_question_parsing_message()}
-            - When parsing the text, please make sure to give the values (the ones assigned to percentiles) in terms of the correct units.
-            - The units for the forecast are: {question.unit_of_measure}
-            - Your work will be shown publicly with these units stated verbatim after the numbers your parse.
-            - As an example, someone else guessed that the answer will be between {question.lower_bound} {question.unit_of_measure} and {question.upper_bound} {question.unit_of_measure}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
-            - If the answer doesn't give the answer in the correct units, you should parse it in the right units. For instance if the answer gives numbers as $500,000,000 and units are "B $" then you should parse the answer as 0.5 (since $500,000,000 is $0.5 billion).
-            - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
-            - Turn any values that are in scientific notation into regular numbers.
-            """
-        )
-        percentile_list: list[Percentile] = await structure_output(
-            reasoning,
-            list[Percentile],
-            model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
-            num_validation_samples=self._structure_output_validation_samples,
-        )
+        percentile_list: list[Percentile] | None = None
+        found = parse_percentile_lines(reasoning)
+        if found is not None and len(found) >= 6:
+            candidate = tidy_percentiles(found)
+            if not percentiles_look_wrong(
+                candidate, question.lower_bound, question.upper_bound
+            ):
+                percentile_list = candidate
+
+        if percentile_list is None:
+            # Words, units or odd formatting: let the parser model convert it.
+            parsed: list[Percentile] = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=clean_indents(
+                    f"""
+                    The text gives a forecast distribution for the numeric question: "{question.question_text}".
+                    {self._create_single_distribution_parsing_message(question)}
+                    - Give every value in the correct units. The units are: {question.unit_of_measure}
+                    - For scale: another forecaster guessed the answer lies between {question.lower_bound} and {question.upper_bound} in those units.
+                    - If the text gives numbers in other units, convert them. For example, if the text says $500,000,000 and the units are "B $", return 0.5.
+                    - If percentiles are not explicitly given, do not return a parsed output; say the answer is not explicitly given.
+                    - Turn scientific notation into regular numbers.
+                    """
+                ),
+                num_validation_samples=self._structure_output_validation_samples,
+            )
+            percentile_list = tidy_percentiles(
+                {item.percentile * 100.0: item.value for item in parsed}
+            )
+            if percentiles_look_wrong(
+                percentile_list, question.lower_bound, question.upper_bound
+            ):
+                raise ValueError(
+                    f"Forecast by {model_name} for {question.page_url} sits far outside "
+                    "the question's range (likely a unit mix-up); discarding it."
+                )
+
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
+            f"Forecast for {question.page_url} by {model_name}: {prediction.declared_percentiles}"
         )
-        return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
+        return ReasonedPrediction(
+            prediction_value=prediction,
+            reasoning=self._with_model_header(model_name, reasoning),
+        )
 
-    ##################################### DATE QUESTIONS #####################################
+    # ------------------------------ DATE ------------------------------
+    # Date and conditional questions are not used in the FutureEval bot
+    # tournaments today. They follow the official template's approach so the
+    # bot still answers them if they appear.
 
     async def _run_forecast_on_date(
         self, question: DateQuestion, research: str
@@ -440,111 +1200,81 @@ class FallTemplateBot2026(ForecastBot):
         )
         prompt = clean_indents(
             f"""
-            You are a professional forecaster interviewing for a job.
+            You are forecasting a question whose answer is a date. Aim to be well calibrated.
 
-            Your interview question is:
-            {question.question_text}
-
-            Background:
-            {question.background_info}
-
-            {question.resolution_criteria}
-
-            {question.fine_print}
-
-            Your research assistant says:
-            {research}
-
-            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            {question_context(question)}
 
             {lower_bound_message}
             {upper_bound_message}
 
-            Formatting Instructions:
-            - This is a date question, and as such, the answer must be expressed in terms of dates.
-            - The dates must be written in the format of YYYY-MM-DD. If hours matter, please append the date with the hour in UTC and military time: YYYY-MM-DDTHH:MM:SSZ. No other formatting is allowed.
-            - Always start with a lower date chronologically and then increase from there.
-            - Do NOT forget this. The dates must be written in chronological order starting at the earliest time at percentile 10 and increasing from there.
+            Research briefing (may contain errors or old news; check the dates):
+            {research}
 
-            Before answering you write:
-            (a) The time left until the outcome to the question is known.
+            Before answering, write briefly:
+            (a) The time left until the outcome is known.
             (b) The outcome if nothing changed.
             (c) The outcome if the current trend continued.
             (d) The expectations of experts and markets.
-            (e) A brief description of an unexpected scenario that results in a low outcome.
-            (f) A brief description of an unexpected scenario that results in a high outcome.
+            (e) A scenario that gives an unexpectedly early date and one that gives an unexpectedly late date.
 
+            {FINAL_CHECK}
+            Set a wide 90/10 range to allow for surprises.
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
 
-            The last thing you write is your final answer as:
-            "
-            Percentile 10: YYYY-MM-DD (oldest date)
+            Formatting rules:
+            - Write dates as YYYY-MM-DD. If hours matter, use YYYY-MM-DDTHH:MM:SSZ (UTC).
+            - Dates must be in chronological order, earliest at percentile 10.
+
+            End with your final answer in exactly this form:
+            Percentile 10: YYYY-MM-DD
             Percentile 20: YYYY-MM-DD
             Percentile 40: YYYY-MM-DD
             Percentile 60: YYYY-MM-DD
             Percentile 80: YYYY-MM-DD
-            Percentile 90: YYYY-MM-DD (newest date)
-            "
+            Percentile 90: YYYY-MM-DD
             """
         )
-        forecast = await self._date_prompt_to_forecast(question, prompt)
-        return forecast
-
-    async def _date_prompt_to_forecast(
-        self,
-        question: DateQuestion,
-        prompt: str,
-    ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
-        parsing_instructions = clean_indents(
-            f"""
-            The text given to you is trying to give a forecast distribution for a date question.
-            - This text is trying to answer the question: "{question.question_text}".
-            {self._create_single_distribution_parsing_message(question)}
-            {self._create_resolved_question_parsing_message()}
-            - As an example, someone else guessed that the answer will be between {question.lower_bound} and {question.upper_bound}, so the numbers parsed from an answer like this would be verbatim "{question.lower_bound}" and "{question.upper_bound}".
-            - The output is given as dates/times please format it into a valid datetime parsable string. Assume midnight UTC if no hour is given.
-            - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
-            """
-        )
-        date_percentile_list: list[DatePercentile] = await structure_output(
+        model_name, reasoning = await self._invoke_forecaster(question, prompt)
+        date_percentiles: list[DatePercentile] = await structure_output(
             reasoning,
             list[DatePercentile],
             model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
+            additional_instructions=clean_indents(
+                f"""
+                The text gives a forecast distribution for the date question: "{question.question_text}".
+                {self._create_single_distribution_parsing_message(question)}
+                - For scale: another forecaster guessed the answer lies between {question.lower_bound} and {question.upper_bound}.
+                - Return each date as a valid datetime string. Assume midnight UTC if no hour is given.
+                - If percentiles are not explicitly given, do not return a parsed output; say the answer is not explicitly given.
+                """
+            ),
             num_validation_samples=self._structure_output_validation_samples,
         )
-
         percentile_list = [
-            Percentile(
-                percentile=percentile.percentile,
-                value=percentile.value.timestamp(),
-            )
-            for percentile in date_percentile_list
+            Percentile(percentile=item.percentile, value=item.value.timestamp())
+            for item in date_percentiles
         ]
         prediction = NumericDistribution.from_question(percentile_list, question)
-        logger.info(
-            f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
+        return ReasonedPrediction(
+            prediction_value=prediction,
+            reasoning=self._with_model_header(model_name, reasoning),
         )
-        return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
 
-    def _create_resolved_question_parsing_message(self) -> str:
-        return "- If the text concludes that the question has already resolved *in the past* (i.e. it treats the question as decided rather than something to forecast), please DO NOT return a parsed output, even if a final forecast is also given. Instead indicate that the answer is not explicitly given in the text.\n"
+    # ------------------------------ SHARED HELPERS ------------------------------
 
     def _create_single_distribution_parsing_message(
         self, question: NumericQuestion | DateQuestion
     ) -> str:
         message = (
-            "- The text may contain multiple percentile distributions (e.g. forecasts for several related questions/entities, or intermediate drafts before a final answer). You must return exactly ONE distribution: the single final distribution that answers the question stated above.\n"
-            "- Never merge or concatenate percentile lists that refer to different entities, options, or scenarios. Each percentile should appear at most once in your output.\n"
-            "- If there are multiple final distributions and you cannot tell which one answers the question stated above, do not guess or combine them. Instead indicate that the answer is not explicitly given in the text."
+            "- The text may contain several percentile lists (drafts, or forecasts for related items). "
+            "Return exactly ONE: the final distribution that answers the question above.\n"
+            "- Never merge lists that refer to different items. Each percentile should appear at most once.\n"
+            "- If you cannot tell which list is the final answer, do not guess; say the answer is not explicitly given."
         )
         if question.group_question_option is not None:
             message += (
-                f'\n- This question is specifically about "{question.group_question_option}" (one subquestion within a group of related questions). '
-                f'If the text gives distributions for multiple subjects, return only the distribution for "{question.group_question_option}".'
+                f'\n- This question is specifically about "{question.group_question_option}" '
+                "(one sub-question of a group). Return only the distribution for it."
             )
         return message
 
@@ -552,34 +1282,73 @@ class FallTemplateBot2026(ForecastBot):
         self, question: NumericQuestion | DateQuestion
     ) -> tuple[str, str]:
         if isinstance(question, NumericQuestion):
-            if question.nominal_upper_bound is not None:
-                upper_bound_number = question.nominal_upper_bound
-            else:
-                upper_bound_number = question.upper_bound
-            if question.nominal_lower_bound is not None:
-                lower_bound_number = question.nominal_lower_bound
-            else:
-                lower_bound_number = question.lower_bound
-            unit_of_measure = question.unit_of_measure
+            upper_bound_number: Any = (
+                question.nominal_upper_bound
+                if question.nominal_upper_bound is not None
+                else question.upper_bound
+            )
+            lower_bound_number: Any = (
+                question.nominal_lower_bound
+                if question.nominal_lower_bound is not None
+                else question.lower_bound
+            )
+            unit_of_measure = question.unit_of_measure or ""
         elif isinstance(question, DateQuestion):
             upper_bound_number = question.upper_bound.date().isoformat()
             lower_bound_number = question.lower_bound.date().isoformat()
             unit_of_measure = ""
         else:
-            raise ValueError()
+            raise ValueError(f"Bounds requested for unsupported type {type(question)}")
 
         if question.open_upper_bound:
-            upper_bound_message = f"The question creator thinks the number is likely not higher than {upper_bound_number} {unit_of_measure}."
+            upper_bound_message = f"The question creator thinks the answer is likely not higher than {upper_bound_number} {unit_of_measure}."
         else:
             upper_bound_message = f"The outcome can not be higher than {upper_bound_number} {unit_of_measure}."
 
         if question.open_lower_bound:
-            lower_bound_message = f"The question creator thinks the number is likely not lower than {lower_bound_number} {unit_of_measure}."
+            lower_bound_message = f"The question creator thinks the answer is likely not lower than {lower_bound_number} {unit_of_measure}."
         else:
             lower_bound_message = f"The outcome can not be lower than {lower_bound_number} {unit_of_measure}."
         return upper_bound_message, lower_bound_message
 
-    ##################################### CONDITIONAL QUESTIONS #####################################
+    # ------------------------------ AGGREGATION ------------------------------
+
+    async def _aggregate_predictions(
+        self,
+        predictions: list[PredictionTypes],
+        question: MetaculusQuestion,
+    ) -> PredictionTypes:
+        aggregate = await super()._aggregate_predictions(predictions, question)
+
+        if isinstance(question, BinaryQuestion) and isinstance(
+            aggregate, (int, float)
+        ):
+            capped = max(BINARY_MIN, min(BINARY_MAX, float(aggregate)))
+            if capped != aggregate:
+                logger.info(
+                    f"Capped {question.page_url} from {aggregate:.3f} to {capped:.3f}"
+                )
+            return capped
+
+        if isinstance(question, MultipleChoiceQuestion) and isinstance(
+            aggregate, PredictedOptionList
+        ):
+            floored = floor_and_normalize(
+                [option.probability for option in aggregate.predicted_options],
+                MC_MIN_OPTION_PROB,
+            )
+            return PredictedOptionList(
+                predicted_options=[
+                    PredictedOption(
+                        option_name=option.option_name, probability=probability
+                    )
+                    for option, probability in zip(aggregate.predicted_options, floored)
+                ]
+            )
+
+        return aggregate
+
+    # ------------------------------ CONDITIONAL ------------------------------
 
     async def _run_forecast_on_conditional(
         self, question: ConditionalQuestion, research: str
@@ -606,7 +1375,7 @@ class FallTemplateBot2026(ForecastBot):
             {yes_info.reasoning}
             ## No Question Reasoning
             {no_info.reasoning}
-        """
+            """
         )
         full_prediction = ConditionalPrediction(
             parent=parent_info.prediction_value,  # type: ignore
@@ -629,7 +1398,6 @@ class FallTemplateBot2026(ForecastBot):
             and previous_forecasts
             and question_type not in self.force_reforecast_in_conditional
         ):
-            # TODO: add option to not affirm current parent/child forecasts, create new forecast
             previous_forecast = previous_forecasts[-1]
             current_utc_time = datetime.now(timezone.utc)
             if (
@@ -661,12 +1429,12 @@ class FallTemplateBot2026(ForecastBot):
             ---
             ## {question_type} Question Information
             You have previously forecasted the {question_type} Question to the value: {DataOrganizer.get_readable_prediction(reasoning.prediction_value)}
-            This is relevant information for your current forecast, but it is NOT your current forecast, but previous forecasting information that is relevant to your current forecast.
-            The reasoning for the {question_type} Question was as such:
+            This is relevant information for your current forecast, but it is NOT your current forecast.
+            The reasoning for the {question_type} Question was:
             ```
             {reasoning.reasoning}
             ```
-            This is absolutely essential: do NOT use this reasoning to re-forecast the {question_type} question.
+            Do NOT use this reasoning to re-forecast the {question_type} question.
             """
         )
 
@@ -677,10 +1445,77 @@ class FallTemplateBot2026(ForecastBot):
             return ""
         return clean_indents(
             """
-            As you are given a conditional question with a parent and child, you are to only forecast the **CHILD** question, given the parent question's resolution.
-            You never re-forecast the parent question under any circumstances, but you use probabilistic reasoning, strongly considering the parent question's resolution, to forecast the child question.
+            This is a conditional question with a parent and a child. Forecast only the CHILD question, given the stated resolution of the parent.
+            Never re-forecast the parent question.
             """
         )
+
+
+# =============================================================================
+#  START-UP
+# =============================================================================
+
+
+_credit_at_start: float | None = None
+
+
+def print_spend_for_this_run() -> None:
+    """Shows what the run cost, read from the key's balance before and after."""
+    if _credit_at_start is None:
+        return
+    remaining = fetch_openrouter_credit_remaining()
+    if remaining is None:
+        return
+    print(
+        f"💳  This run spent about ${max(0.0, _credit_at_start - remaining):.2f}. "
+        f"Credit left: ${remaining:.2f}"
+    )
+
+
+def choose_profile() -> str:
+    """Profile from BOT_PROFILE or the default; drops to economy when credit is low."""
+    profile_name = (os.getenv("BOT_PROFILE") or DEFAULT_PROFILE).strip().lower()
+    if profile_name not in PROFILES:
+        logger.warning(
+            f"Unknown BOT_PROFILE '{profile_name}'; using '{DEFAULT_PROFILE}' instead."
+        )
+        profile_name = DEFAULT_PROFILE
+
+    remaining = fetch_openrouter_credit_remaining()
+    global _credit_at_start
+    _credit_at_start = remaining
+    if remaining is not None:
+        print(f"💳  OpenRouter credit left: ${remaining:.2f}")
+        if remaining < LOW_CREDIT_USD and profile_name != "economy":
+            print(
+                f"⚠️   Less than ${LOW_CREDIT_USD:.0f} left: using the 'economy' profile for this run."
+            )
+            profile_name = "economy"
+    return profile_name
+
+
+def build_bot(publish_to_metaculus: bool) -> EnsembleForecastBot:
+    profile_name = choose_profile()
+    roster = ModelRoster(profile_name, fetch_openrouter_model_ids())
+    bot = EnsembleForecastBot(
+        roster=roster,
+        use_research_summary_to_forecast=False,
+        publish_reports_to_metaculus=publish_to_metaculus,
+        folder_to_save_reports_to=None,
+        skip_previously_forecasted_questions=True,
+        extra_metadata_in_explanation=True,
+        # One good forecast is better than a skipped question.
+        required_successful_predictions=0.2,
+    )
+    print(f"🧭  Profile: {profile_name}")
+    print(
+        "🧠  Forecasters: "
+        + ", ".join(model_label(llm) for llm in bot.forecaster_llms)
+    )
+    search_name = model_label(bot.search_llms[0]) if bot.search_llms else "none"
+    asknews = "on" if bot._asknews_is_configured() else "off (no AskNews keys set)"
+    print(f"🔎  Web search model: {search_name} | AskNews: {asknews}\n")
+    return bot
 
 
 if __name__ == "__main__":
@@ -689,7 +1524,7 @@ if __name__ == "__main__":
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
-    parser = argparse.ArgumentParser(description="Run the template forecasting bot")
+    parser = argparse.ArgumentParser(description="Run the forecasting bot")
     parser.add_argument(
         "--mode",
         type=str,
@@ -704,78 +1539,57 @@ if __name__ == "__main__":
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. The `llms=` block below is commented out to use
-    # whichever default models forecasting-tools picks based on your env vars;
-    # uncomment and edit to pin specific models.
-    template_bot = FallTemplateBot2026(
-        research_reports_per_question=1,
-        predictions_per_research_report=5,
-        use_research_summary_to_forecast=False,
-        publish_reports_to_metaculus=publish_to_metaculus,
-        folder_to_save_reports_to=None,
-        skip_previously_forecasted_questions=True,
-        extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
-    )
+    if run_mode == "metaculus_cup" and not RUN_METACULUS_CUP:
+        print(
+            "ℹ️   Metaculus Cup runs are switched off (bots cannot win prizes there). "
+            "Nothing was forecast and nothing was spent."
+        )
+        raise SystemExit(0)
+    if run_mode == "tournament" and not (RUN_MINIBENCH or RUN_SEASONAL_TOURNAMENT):
+        print("ℹ️   Both tournaments are switched off in the settings. Nothing to do.")
+        raise SystemExit(0)
 
-    # Per-mode tournament URL shown in the summary banner footer. These
-    # piggyback on the forecasting_tools SDK constants and need updating
-    # whenever those rotate seasons.
+    bot = build_bot(publish_to_metaculus)
+    client = MetaculusClient()
+
+    # The template's summary banner uses these season links; update them when
+    # the season changes (the ids themselves come from forecasting-tools).
     TOURNAMENT_URLS = {
         "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
         "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
         "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
     }
 
-    # Dispatch on mode. Each branch produces a list of ForecastReport (or
-    # exceptions, since return_exceptions=True) which then flows into the
-    # summary printers below.
-    client = MetaculusClient()
-    if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-            )
-        )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
-            )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
-    elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
+    async def run_all() -> list[Any]:
+        reports: list[Any] = []
+        if run_mode == "tournament":
+            # MiniBench first: its questions stay open for only a few hours.
+            if RUN_MINIBENCH:
+                reports += await bot.forecast_on_tournament(
+                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
+                )
+            if RUN_SEASONAL_TOURNAMENT:
+                reports += await bot.forecast_on_tournament(
+                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                )
+        elif run_mode == "metaculus_cup":
+            bot.skip_previously_forecasted_questions = False
+            reports += await bot.forecast_on_tournament(
                 client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
             )
-        )
-    elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
-        # https://www.metaculus.com/tournament/bot-testing-area/
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
+        elif run_mode == "test_questions":
+            # The bot-testing-area tournament holds every question type and is
+            # the place to check the bot works before it joins a real tournament.
+            bot.skip_previously_forecasted_questions = False
+            reports += await bot.forecast_on_tournament(
                 "bot-testing-area", return_exceptions=True
             )
-        )
+        return reports
 
-    template_bot.log_report_summary(forecast_reports)
+    forecast_reports = asyncio.run(run_all())
+
+    print_spend_for_this_run()
+    bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
