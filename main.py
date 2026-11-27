@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -243,6 +244,49 @@ def fetch_openrouter_credit_remaining(timeout: int = 20) -> float | None:
         return float(remaining) if remaining is not None else None
     except Exception as error:
         logger.warning(f"Could not read the OpenRouter credit balance: {error}")
+        return None
+
+
+def openrouter_account_has_credit(model_id: str, timeout: int = 30) -> bool | None:
+    """One-token probe: False when OpenRouter says the account has no credit.
+
+    The key's own limit says nothing about the account balance, so the only
+    reliable check is a real (near-free) call. None means "could not tell".
+    """
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        return None
+    body = json.dumps(
+        {
+            "model": model_id.removeprefix("openrouter/"),
+            "messages": [{"role": "user", "content": "ok"}],
+            "max_tokens": 16,
+        }
+    ).encode("utf-8")
+    try:
+        request = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "User-Agent": "futureeval-bot",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as error:
+        if error.code == 402:
+            return False
+        if error.code == 401:
+            raise SystemExit(
+                "❌  OpenRouter rejected OPENROUTER_API_KEY (401). "
+                "Update the repository secret with a valid key."
+            )
+        logger.warning(f"Credit probe returned HTTP {error.code}; carrying on.")
+        return None
+    except Exception as error:
+        logger.warning(f"Credit probe failed ({error}); carrying on.")
         return None
 
 
@@ -1550,6 +1594,17 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     bot = build_bot(publish_to_metaculus)
+
+    probe_model = bot.utility_llm.model
+    if openrouter_account_has_credit(probe_model) is False:
+        print(
+            "💳  The OpenRouter account has no credit, so no model can run. "
+            "Nothing was forecast and nothing was published. "
+            "Add credit (or wait for the Metaculus free credits) and run again."
+        )
+        # A manual test should show as failed; scheduled runs just skip quietly.
+        raise SystemExit(1 if run_mode == "test_questions" else 0)
+
     client = MetaculusClient()
 
     # The template's summary banner uses these season links; update them when
