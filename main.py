@@ -1062,6 +1062,8 @@ class EnsembleForecastBot(ForecastBot):
             # The research summary is one more model call per question: not worth
             # a free request, the full briefing is used for forecasting anyway.
             kwargs["enable_summarize_research"] = False
+            # When an answer has to be re-read by a model, do it once, not twice.
+            self._structure_output_validation_samples = 1
         super().__init__(
             predictions_per_research_report=len(self.forecaster_llms),
             research_reports_per_question=1,
