@@ -134,6 +134,20 @@ MODEL_FAMILIES: dict[str, list[str]] = {
     "anthropic_mid": ["anthropic/claude-sonnet-5.5"],
     "anthropic_small": ["anthropic/claude-haiku-5.5"],
     "google_flagship": ["google/gemini-4-argon"],
+    # Models that cost nothing on OpenRouter (ids ending in ":free"). Free capacity
+    # comes and goes, so each family ends with OpenRouter's own free router.
+    "free_a": ["baidu/ernie-5.5-flash-preview:free", "openrouter/free"],
+    "free_b": [
+        "nvidia/nemotron-3.5-super-vl:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter/free",
+    ],
+    "free_c": [
+        "particle-ai/particle-1:free",
+        "google/gemma-4-31b-it:free",
+        "openrouter/free",
+    ],
+    "free_router": ["openrouter/free"],
 }
 
 # (family, reasoning effort). Effort None means "provider default".
@@ -177,6 +191,29 @@ PROFILES: dict[str, dict[str, Any]] = {
         "agent_rounds": 3,
     },
 }
+
+# The "free" profile spends nothing: free models only, and news headlines from
+# public RSS feeds instead of paid web search. The bot switches to it by itself
+# when the OpenRouter account has no credit. OpenRouter allows 50 free requests
+# a day (1,000 a day for good once $10 of credit has ever been bought) and 20 a
+# minute, so this profile is frugal: 3 forecasts and 1 research-agent call per question.
+PROFILES["free"] = {
+    "forecasters": [("free_a", None), ("free_b", None), ("free_c", None)],
+    "search": None,
+    "second_search": False,
+    "agent_rounds": 1,
+    "review": False,
+    "fallbacks": ["free_router"],
+    "utility": "free_a",
+    "max_tokens": 8_000,
+    "tries": 1,
+}
+
+# Free profile only: questions forecast per run, and seconds between model calls
+# (keeps the bot under the 20-requests-a-minute limit).
+FREE_MAX_QUESTIONS_PER_RUN = 6
+FREE_TEST_QUESTIONS = 3
+FREE_SECONDS_BETWEEN_CALLS = 3.5
 
 # Tried, in this order, when a forecaster's own model fails on a call.
 FALLBACK_FAMILIES = ["openai_small", "anthropic_small", "openai_mid"]
@@ -290,6 +327,98 @@ def openrouter_account_has_credit(model_id: str, timeout: int = 30) -> bool | No
         return None
 
 
+# =============================================================================
+#  FREE NEWS SEARCH (no key, no cost)
+# =============================================================================
+
+NEWS_FEEDS = [
+    "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en",
+    "https://www.bing.com/news/search?q={query}&format=rss",
+]
+
+
+def news_query(text: str, max_words: int = 14) -> str:
+    """A question or follow-up turned into a short search-engine query."""
+    cleaned = re.sub(r"[?\"“”()\[\]]", " ", text or "")
+    cleaned = re.sub(
+        r"^\s*(will|what|which|who|when|how many|how much|how|is|are|does|do|did)\s+",
+        "",
+        cleaned.strip(),
+        flags=re.IGNORECASE,
+    )
+    return " ".join(cleaned.split()[:max_words])
+
+
+def parse_news_feed(xml_text: str) -> list[dict[str, str]]:
+    """Items of an RSS feed as {date, source, title, summary}; [] if unreadable."""
+    import xml.etree.ElementTree as ElementTree
+    from email.utils import parsedate_to_datetime
+
+    try:
+        root = ElementTree.fromstring(xml_text)
+    except ElementTree.ParseError:
+        return []
+    items: list[dict[str, str]] = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        if not title:
+            continue
+        date = ""
+        try:
+            date = parsedate_to_datetime(item.findtext("pubDate") or "").strftime(
+                "%Y-%m-%d"
+            )
+        except Exception:
+            pass
+        source = ""
+        for child in item:
+            if child.tag.split("}")[-1].lower() == "source" and (child.text or "").strip():
+                source = child.text.strip()
+        summary = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
+        summary = " ".join(summary.replace("&nbsp;", " ").split())
+        squeeze = lambda value: re.sub(r"[^a-z0-9]+", "", value.lower())  # noqa: E731
+        if squeeze(summary).startswith(squeeze(title)[:30]):
+            summary = ""  # Google repeats the headline here
+        items.append(
+            {"date": date, "source": source, "title": title, "summary": summary[:240]}
+        )
+    return items
+
+
+def keyless_news_search(query: str, max_items: int = 12, timeout: int = 20) -> str:
+    """Recent headlines for the query from public RSS feeds, newest first ('' if none)."""
+    import urllib.parse
+
+    quoted = urllib.parse.quote_plus(news_query(query))
+    if not quoted:
+        return ""
+    found: dict[str, dict[str, str]] = {}
+    for feed in NEWS_FEEDS:
+        try:
+            request = urllib.request.Request(
+                feed.format(query=quoted),
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; futureeval-bot)",
+                    "Accept-Language": "en-US,en;q=0.8",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                text = response.read().decode("utf-8", errors="replace")
+        except Exception as error:
+            logger.warning(f"News feed {feed.split('/')[2]} failed: {error}")
+            continue
+        for item in parse_news_feed(text):
+            found.setdefault(item["title"].lower()[:80], item)
+    items = sorted(found.values(), key=lambda item: item["date"], reverse=True)
+    lines = []
+    for item in items[:max_items]:
+        line = f"- {item['date'] or 'undated'} | {item['source'] or 'unknown source'} | {item['title']}"
+        if item["summary"]:
+            line += f" — {item['summary']}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 class ModelRoster:
     """Turns family names into ready-to-call models for the chosen profile."""
 
@@ -329,6 +458,9 @@ class ModelRoster:
         model_id = self.resolve(family)
         if model_id is None:
             return None
+        # A profile may cap answer length and retries (the free one does).
+        max_tokens = min(max_tokens, int(self.profile.get("max_tokens", max_tokens)))
+        allowed_tries = min(allowed_tries, int(self.profile.get("tries", allowed_tries)))
         kwargs: dict[str, Any] = {
             "model": f"openrouter/{model_id}",
             "temperature": None,  # reasoning models: leave sampling to the provider
@@ -347,8 +479,8 @@ class ModelRoster:
             llm = self.make_llm(family, effort)
             if llm is None:
                 # Keep the number of forecasts: stand in the first fallback that exists.
-                for fallback_family in FALLBACK_FAMILIES:
-                    llm = self.make_llm(fallback_family, "high")
+                for fallback_family in self.fallback_families:
+                    llm = self.make_llm(fallback_family, self.fallback_effort)
                     if llm is not None:
                         break
             if llm is not None:
@@ -360,10 +492,26 @@ class ModelRoster:
             )
         return llms
 
+    @property
+    def is_free(self) -> bool:
+        return self.profile.get("search", "") is None
+
+    @property
+    def fallback_families(self) -> list[str]:
+        return list(self.profile.get("fallbacks", FALLBACK_FAMILIES))
+
+    @property
+    def fallback_effort(self) -> str | None:
+        return None if self.is_free else "high"
+
+    @property
+    def utility_effort(self) -> str | None:
+        return None if self.is_free else "low"
+
     def fallbacks(self) -> list[GeneralLlm]:
         llms = []
-        for family in FALLBACK_FAMILIES:
-            llm = self.make_llm(family, "high", allowed_tries=1)
+        for family in self.fallback_families:
+            llm = self.make_llm(family, self.fallback_effort, allowed_tries=1)
             if llm is not None:
                 llms.append(llm)
         return llms
@@ -375,6 +523,8 @@ class ModelRoster:
         search, then stronger families, then the profile's choice with
         OpenRouter's generic search engine.
         """
+        if self.profile["search"] is None:
+            return []  # the free profile reads news feeds instead
         family, effort = self.profile["search"]
         llms: list[GeneralLlm] = []
         seen: set[str] = set()
@@ -406,13 +556,18 @@ class ModelRoster:
         return llms
 
     def utility_llm(self) -> GeneralLlm:
+        effort = self.utility_effort
         llm = self.make_llm(
-            UTILITY_FAMILY, "low", timeout=180, max_tokens=8_000, allowed_tries=3
+            self.profile.get("utility", UTILITY_FAMILY),
+            effort,
+            timeout=180,
+            max_tokens=8_000,
+            allowed_tries=3,
         )
         if llm is None:
-            for family in FALLBACK_FAMILIES:
+            for family in self.fallback_families:
                 llm = self.make_llm(
-                    family, "low", timeout=180, max_tokens=8_000, allowed_tries=3
+                    family, effort, timeout=180, max_tokens=8_000, allowed_tries=3
                 )
                 if llm is not None:
                     break
@@ -671,7 +826,14 @@ def research_prompt(question: MetaculusQuestion, focus: str) -> str:
     )
 
 
-def gap_prompt(question: MetaculusQuestion, research: str) -> str:
+def gap_prompt(
+    question: MetaculusQuestion, research: str, keyword_queries: bool = False
+) -> str:
+    style = (
+        "a short news-search query of 3 to 8 keywords (names, places, the key term; no full sentences)"
+        if keyword_queries
+        else "one specific thing to look up, written so that a search engine could answer it"
+    )
     return clean_indents(
         f"""
         You are the research lead for a forecaster. Read the question and the briefing
@@ -688,8 +850,8 @@ def gap_prompt(question: MetaculusQuestion, research: str) -> str:
 
         Answer in exactly this format and nothing else:
         - If nothing important is missing, write one line: ENOUGH
-        - Otherwise write at most {AGENT_MAX_FOLLOWUPS} lines, each starting with "SEARCH:" followed by one
-          specific thing to look up, written so that a search engine could answer it.
+        - Otherwise write at most {AGENT_MAX_FOLLOWUPS} lines, each starting with "SEARCH:" followed by
+          {style}.
         """
     )
 
@@ -883,6 +1045,11 @@ class EnsembleForecastBot(ForecastBot):
         self._search_start_index = 0
         self.use_second_search = bool(roster.profile["second_search"])
         self.utility_llm = roster.utility_llm()
+        self.free_mode = roster.is_free
+        self.agent_review = bool(roster.profile.get("review", True))
+        self.free_quota_exhausted = False
+        self._free_gate: asyncio.Lock | None = None
+        self._last_free_call = 0.0
         env_rounds = os.getenv("AGENT_ROUNDS", "").strip()
         self.agent_rounds = (
             max(0, min(4, int(env_rounds)))
@@ -891,6 +1058,10 @@ class EnsembleForecastBot(ForecastBot):
         )
         utility = self.utility_llm
         self._slot_counters: dict[Any, int] = {}
+        if self.free_mode:
+            # The research summary is one more model call per question: not worth
+            # a free request, the full briefing is used for forecasting anyway.
+            kwargs["enable_summarize_research"] = False
         super().__init__(
             predictions_per_research_report=len(self.forecaster_llms),
             research_reports_per_question=1,
@@ -902,6 +1073,38 @@ class EnsembleForecastBot(ForecastBot):
             },
             **kwargs,
         )
+
+    # ------------------------------ FREE-TIER CARE ------------------------------
+
+    async def _call(self, llm: GeneralLlm, prompt: str) -> str:
+        """
+        One model call. In free mode calls are spaced out (20-a-minute limit) and,
+        once OpenRouter says the daily free allowance is used up, later calls are
+        refused straight away instead of being sent and failing one by one.
+        """
+        if not self.free_mode:
+            return await llm.invoke(prompt)
+        if self.free_quota_exhausted:
+            raise RuntimeError("The daily allowance of free requests is used up.")
+        if self._free_gate is None:
+            self._free_gate = asyncio.Lock()
+        async with self._free_gate:
+            loop = asyncio.get_running_loop()
+            wait = self._last_free_call + FREE_SECONDS_BETWEEN_CALLS - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_free_call = loop.time()
+        try:
+            return await llm.invoke(prompt)
+        except Exception as error:
+            if "per-day" in str(error).lower() or "per day" in str(error).lower():
+                self.free_quota_exhausted = True
+            raise
+
+    async def summarize_research(self, question: MetaculusQuestion, research: str) -> str:
+        if self.free_mode:
+            return research[:1500]  # the headlines themselves, no model call
+        return await super().summarize_research(question, research)
 
     # ------------------------------ RESEARCH ------------------------------
 
@@ -926,6 +1129,10 @@ class EnsembleForecastBot(ForecastBot):
                     )
                 else:
                     jobs["Web search"] = self._web_research(question, "combined")
+            elif self.free_mode:
+                jobs["Recent news headlines (newest first)"] = asyncio.to_thread(
+                    keyless_news_search, question.question_text
+                )
 
             sections: list[str] = []
             if jobs:
@@ -963,14 +1170,17 @@ class EnsembleForecastBot(ForecastBot):
         gives the forecasters the case for and against. Any failure here is logged and
         skipped: the first briefing is always kept.
         """
-        if self.agent_rounds <= 0 or not self.search_llms:
+        if self.agent_rounds <= 0 or not (self.search_llms or self.free_mode):
             return sections
         sections = list(sections)
         asked: set[str] = set()
         for round_number in range(1, self.agent_rounds + 1):
             try:
-                reply = await self.utility_llm.invoke(
-                    gap_prompt(question, "\n\n".join(sections))
+                reply = await self._call(
+                    self.utility_llm,
+                    gap_prompt(
+                        question, "\n\n".join(sections), keyword_queries=self.free_mode
+                    ),
                 )
             except Exception as error:
                 logger.warning(f"Research agent could not review {question.page_url}: {error}")
@@ -992,9 +1202,11 @@ class EnsembleForecastBot(ForecastBot):
                     added += 1
             if added == 0:
                 break
+        if not self.agent_review:
+            return sections
         try:
-            review = await self.utility_llm.invoke(
-                review_prompt(question, "\n\n".join(sections))
+            review = await self._call(
+                self.utility_llm, review_prompt(question, "\n\n".join(sections))
             )
             if review and review.strip():
                 sections.append(f"## Sceptical review of the briefing\n{review.strip()}")
@@ -1003,6 +1215,11 @@ class EnsembleForecastBot(ForecastBot):
         return sections
 
     async def _follow_up_search(self, question: MetaculusQuestion, query: str) -> str:
+        if self.free_mode:
+            headlines = await asyncio.to_thread(keyless_news_search, query, 8)
+            if not headlines:
+                raise RuntimeError(f"No headlines found for '{query}'.")
+            return headlines
         prompt = follow_up_prompt(question, query)
         last_error: BaseException | None = None
         for index in range(self._search_start_index, len(self.search_llms)):
@@ -1074,7 +1291,7 @@ class EnsembleForecastBot(ForecastBot):
         last_error: BaseException | None = None
         for llm in candidates:
             try:
-                reasoning = await llm.invoke(prompt)
+                reasoning = await self._call(llm, prompt)
                 if reasoning and reasoning.strip():
                     return model_label(llm), reasoning
                 last_error = ValueError(f"{llm.model} returned an empty answer")
@@ -1529,7 +1746,7 @@ def choose_profile() -> str:
     global _credit_at_start
     _credit_at_start = remaining
     if remaining is not None:
-        print(f"💳  OpenRouter credit left: ${remaining:.2f}")
+        print(f"💳  Spending limit left on the OpenRouter key: ${remaining:.2f}")
         if remaining < LOW_CREDIT_USD and profile_name != "economy":
             print(
                 f"⚠️   Less than ${LOW_CREDIT_USD:.0f} left: using the 'economy' profile for this run."
@@ -1540,7 +1757,17 @@ def choose_profile() -> str:
 
 def build_bot(publish_to_metaculus: bool) -> EnsembleForecastBot:
     profile_name = choose_profile()
-    roster = ModelRoster(profile_name, fetch_openrouter_model_ids())
+    available_ids = fetch_openrouter_model_ids()
+    roster = ModelRoster(profile_name, available_ids)
+    if not roster.is_free:
+        probe_id = roster.resolve(roster.profile.get("utility", UTILITY_FAMILY))
+        if probe_id and openrouter_account_has_credit(probe_id) is False:
+            print(
+                "💳  The OpenRouter account has no credit: switching to the 'free' "
+                "profile (free models and public news feeds, nothing is spent)."
+            )
+            profile_name = "free"
+            roster = ModelRoster(profile_name, available_ids)
     bot = EnsembleForecastBot(
         roster=roster,
         use_research_summary_to_forecast=False,
@@ -1556,7 +1783,11 @@ def build_bot(publish_to_metaculus: bool) -> EnsembleForecastBot:
         "🧠  Forecasters: "
         + ", ".join(model_label(llm) for llm in bot.forecaster_llms)
     )
-    search_name = model_label(bot.search_llms[0]) if bot.search_llms else "none"
+    search_name = (
+        model_label(bot.search_llms[0])
+        if bot.search_llms
+        else ("public news feeds" if bot.free_mode else "none")
+    )
     asknews = "on" if bot._asknews_is_configured() else "off (no AskNews keys set)"
     print(f"🔎  Web search model: {search_name} | AskNews: {asknews}\n")
     return bot
@@ -1594,18 +1825,19 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     bot = build_bot(publish_to_metaculus)
-
-    probe_model = bot.utility_llm.model
-    if openrouter_account_has_credit(probe_model) is False:
-        print(
-            "💳  The OpenRouter account has no credit, so no model can run. "
-            "Nothing was forecast and nothing was published. "
-            "Add credit (or wait for the Metaculus free credits) and run again."
-        )
-        # A manual test should show as failed; scheduled runs just skip quietly.
-        raise SystemExit(1 if run_mode == "test_questions" else 0)
-
     client = MetaculusClient()
+
+    async def forecast_tournament(tournament_id: Any, skip_done: bool) -> list[Any]:
+        """The whole tournament; in free mode only a few questions per run."""
+        if not bot.free_mode:
+            return await bot.forecast_on_tournament(tournament_id, return_exceptions=True)
+        questions = client.get_all_open_questions_from_tournament(tournament_id)
+        if skip_done:
+            questions = [q for q in questions if not q.already_forecasted]
+        limit = FREE_TEST_QUESTIONS if run_mode == "test_questions" else FREE_MAX_QUESTIONS_PER_RUN
+        if len(questions) > limit:
+            print(f"🆓  Free profile: forecasting {limit} of {len(questions)} open questions this run.")
+        return await bot.forecast_questions(questions[:limit], return_exceptions=True)
 
     # The template's summary banner uses these season links; update them when
     # the season changes (the ids themselves come from forecasting-tools).
@@ -1620,12 +1852,10 @@ if __name__ == "__main__":
         if run_mode == "tournament":
             # MiniBench first: its questions stay open for only a few hours.
             if RUN_MINIBENCH:
-                reports += await bot.forecast_on_tournament(
-                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
-                )
+                reports += await forecast_tournament(client.CURRENT_MINIBENCH_ID, True)
             if RUN_SEASONAL_TOURNAMENT:
-                reports += await bot.forecast_on_tournament(
-                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                reports += await forecast_tournament(
+                    client.CURRENT_AI_COMPETITION_ID, True
                 )
         elif run_mode == "metaculus_cup":
             bot.skip_previously_forecasted_questions = False
@@ -1636,15 +1866,22 @@ if __name__ == "__main__":
             # The bot-testing-area tournament holds every question type and is
             # the place to check the bot works before it joins a real tournament.
             bot.skip_previously_forecasted_questions = False
-            reports += await bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
-            )
+            reports += await forecast_tournament("bot-testing-area", False)
         return reports
 
     forecast_reports = asyncio.run(run_all())
 
     print_spend_for_this_run()
-    bot.log_report_summary(forecast_reports)
+    try:
+        bot.log_report_summary(forecast_reports)
+    except RuntimeError:
+        # Running out of the daily free allowance part-way is expected, not a fault.
+        if not (bot.free_mode and bot.free_quota_exhausted):
+            raise
+        print(
+            "🆓  Today's free requests are used up. The remaining questions will be "
+            "picked up after midnight UTC."
+        )
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
